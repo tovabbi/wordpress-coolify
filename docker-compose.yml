@@ -7,6 +7,35 @@
 #   SERVICE_PASSWORD_MYSQLROOT -> generated MySQL root password
 #
 # Put your domain on the "nginx" service in the Coolify UI (not on "wordpress").
+#
+# WP-CLI: the "wp-cli" service is a long-running helper container that shares the
+# WordPress files and environment. Run commands with (container name starts with
+# "wp-cli-" and carries your app uuid):
+#   docker exec -it $(docker ps -qf name=wp-cli-<app-uuid>) wp --info
+#   docker exec -it <wp-cli-container> wp plugin list
+#   docker exec -it <wp-cli-container> wp search-replace https://old.tld https://new.tld --all-tables --skip-columns=guid
+# Or use Coolify's "Terminal" on the wp-cli service. PHP memory is 1G for the CLI.
+
+x-wordpress-env: &wordpress-env
+    - TZ=Europe/Budapest
+    - WORDPRESS_DB_HOST=mysql
+    - WORDPRESS_DB_NAME=wordpress
+    - WORDPRESS_DB_USER=wordpress
+    - WORDPRESS_DB_PASSWORD=${SERVICE_PASSWORD_MYSQL}
+    - WORDPRESS_TABLE_PREFIX=wp_
+    - WORDPRESS_DEBUG=0
+    # NOTE: every "$" is written as "$$" so compose does not try to interpolate it.
+    - |
+      WORDPRESS_CONFIG_EXTRA=
+      if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { $$_SERVER['HTTPS'] = 'on'; }
+      define('WP_MEMORY_LIMIT', '256M');
+      define('WP_MAX_MEMORY_LIMIT', '512M');
+      define('FS_METHOD', 'direct');
+      define('DISALLOW_FILE_EDIT', true);
+      define('WP_POST_REVISIONS', 5);
+      define('EMPTY_TRASH_DAYS', 14);
+      define('WP_AUTO_UPDATE_CORE', 'minor');
+      define('DISABLE_WP_CRON', true);
 
 services:
   nginx:
@@ -112,26 +141,7 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
-    environment:
-      - TZ=Europe/Budapest
-      - WORDPRESS_DB_HOST=mysql
-      - WORDPRESS_DB_NAME=wordpress
-      - WORDPRESS_DB_USER=wordpress
-      - WORDPRESS_DB_PASSWORD=${SERVICE_PASSWORD_MYSQL}
-      - WORDPRESS_TABLE_PREFIX=wp_
-      - WORDPRESS_DEBUG=0
-      # NOTE: every "$" is written as "$$" so compose does not try to interpolate it.
-      - |
-        WORDPRESS_CONFIG_EXTRA=
-        if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { $$_SERVER['HTTPS'] = 'on'; }
-        define('WP_MEMORY_LIMIT', '256M');
-        define('WP_MAX_MEMORY_LIMIT', '512M');
-        define('FS_METHOD', 'direct');
-        define('DISALLOW_FILE_EDIT', true);
-        define('WP_POST_REVISIONS', 5);
-        define('EMPTY_TRASH_DAYS', 14);
-        define('WP_AUTO_UPDATE_CORE', 'minor');
-        define('DISABLE_WP_CRON', true);
+    environment: *wordpress-env
     volumes:
       # Whole web root, so wp-config.php, salts, plugins, uploads all persist
       - wordpress-files:/var/www/html
@@ -190,6 +200,29 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
+
+  # WP-CLI helper: same files + same environment as "wordpress", idle until you
+  # "docker exec" into it. Runs as www-data (uid 33, same as PHP-FPM), so files it
+  # writes stay owned correctly.
+  wp-cli:
+    image: wordpress:cli-php8.3
+    restart: unless-stopped
+    user: "33:33"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment: *wordpress-env
+    working_dir: /var/www/html
+    entrypoint: ["tail", "-f", "/dev/null"]
+    volumes:
+      - wordpress-files:/var/www/html
+      - type: bind
+        source: ./php-cli.ini
+        target: /usr/local/etc/php/conf.d/zz-cli.ini
+        content: |
+          memory_limit = 1G
+          max_execution_time = 0
+          date.timezone = Europe/Budapest
 
   # Replaces WP-Cron's "run on page visit" with a real 5-minute timer.
   # Keeps scheduled posts and abandoned-cart emails on time on quiet sites.
