@@ -188,11 +188,14 @@ services:
                 include /etc/nginx/snippets/php-fpm.conf;
             }
 
-            # Long cache for static assets
-            location ~* \.(css|js|jpg|jpeg|png|gif|webp|avif|ico|svg|woff|woff2|ttf|eot|mp4|webm)$ {
+            # Browser caching for static assets (1 year). Must stay BELOW the deny rules
+            # and the .php locations above (first matching regex location wins).
+            # robots.txt / sitemap.xml are deliberately NOT cached. WordPress appends
+            # ?ver= to theme/plugin assets, so a new version gets a new URL.
+            location ~* \.(css|js|ico|svg|woff2?|ttf|otf|eot|jpe?g|png|gif|webp|avif|mp4|webm|mp3|ogg|pdf)$ {
                 include /etc/nginx/snippets/security-headers.conf;
-                expires 30d;
-                add_header Cache-Control "public";
+                expires 1y;
+                add_header Cache-Control "public, immutable";
                 access_log off;
                 log_not_found off;
             }
