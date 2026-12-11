@@ -37,9 +37,19 @@ x-wordpress-env: &wordpress-env
       define('WP_AUTO_UPDATE_CORE', 'minor');
       define('DISABLE_WP_CRON', true);
 
+# Docker keeps container logs forever by default and can fill the disk that is
+# shared with Decidim. Rotate them (see PR notes for the server-wide daemon.json).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   nginx:
-    image: nginx:stable-alpine
+    image: nginx:1.30-alpine
+    mem_limit: 256m
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       - wordpress
@@ -55,11 +65,46 @@ services:
       - /bin/sh
       - -c
       - |
+        mkdir -p /etc/nginx/snippets
+
+        # Shared by every location that sets its own add_header (nginx does not
+        # inherit add_header into a location that defines one).
+        cat > /etc/nginx/snippets/security-headers.conf <<'HEADERS'
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+        add_header Strict-Transport-Security $$hsts always;
+        HEADERS
+
+        # Hand a request to PHP-FPM (used by the PHP and wp-login locations)
+        cat > /etc/nginx/snippets/php-fpm.conf <<'PHPFPM'
+        include fastcgi_params;
+        fastcgi_pass $$fpm;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $$document_root$$fastcgi_script_name;
+        fastcgi_param HTTPS $$fcgi_https;
+        fastcgi_intercept_errors on;
+        fastcgi_buffer_size 32k;
+        fastcgi_buffers 16 16k;
+        fastcgi_read_timeout 300s;
+        fastcgi_send_timeout 300s;
+        PHPFPM
+
         cat > /etc/nginx/conf.d/default.conf <<'NGINXCONF'
         map $$http_x_forwarded_proto $$fcgi_https {
             default off;
             https   on;
         }
+
+        # HSTS only when the visitor really used HTTPS (an empty value sends no header)
+        map $$http_x_forwarded_proto $$hsts {
+            default "";
+            https   "max-age=15552000";
+        }
+
+        # Login brute-force protection: ~6 attempts/minute per client IP
+        limit_req_zone $$binary_remote_addr zone=wplogin:10m rate=6r/m;
 
         server {
             listen 80;
@@ -67,11 +112,21 @@ services:
             root /var/www/html;
             index index.php;
 
+            # Real client IP. Traffic arrives from the Coolify proxy (a private Docker
+            # address) which forwards Cloudflare's CF-Connecting-IP header. Only trust
+            # that header from private ranges, and firewall the origin so that only
+            # Cloudflare can reach ports 80/443 (otherwise the header can be spoofed).
+            set_real_ip_from 10.0.0.0/8;
+            set_real_ip_from 172.16.0.0/12;
+            set_real_ip_from 192.168.0.0/16;
+            real_ip_header CF-Connecting-IP;
+
             # Must match (or be below) PHP's upload_max_filesize / post_max_size
             client_max_body_size 256M;
             client_body_timeout 300s;
 
             server_tokens off;
+            include /etc/nginx/snippets/security-headers.conf;
 
             gzip on;
             gzip_comp_level 5;
@@ -90,40 +145,56 @@ services:
             location = /favicon.ico { log_not_found off; access_log off; }
             location = /robots.txt  { log_not_found off; access_log off; try_files $$uri /index.php?$$args; }
 
+            # ---- Blocked paths --------------------------------------------------
+            # IMPORTANT: nginx uses the FIRST matching regex location, so these deny
+            # rules must stay above the generic "location ~ \.php$" block below.
+
+            # Never execute PHP from writable/generated directories
+            location ~* ^/wp-content/(?:uploads|upgrade|cache|backups?|ai1wm-backups|updraft)/.*\.php$ { return 404; }
+            location ~* ^/(?:uploads|files)/.*\.php$ { return 404; }
+
+            # Core PHP internals are never requested directly (TinyMCE loader excepted)
+            location ~* ^/wp-includes/(?!js/tinymce/wp-tinymce\.php).*\.php$ { return 404; }
+
+            # Config, install and info files
+            location ~* ^/(?:wp-config[^/]*|readme\.html|license\.txt|wp-admin/install\.php)$ { return 404; }
+
+            # Backups, dumps and logs that end up in the web root by accident
+            location ~* \.(?:sql|bak|old|orig|save|swp|log|ini|sh)$ { return 404; }
+
+            # XML-RPC is a brute-force and DDoS-amplification target. Remove this block
+            # only if you use Jetpack or the WordPress mobile app.
+            location = /xmlrpc.php { return 403; }
+
+            # Block dotfiles (keep .well-known for Let's Encrypt etc.)
+            location ~ /\.(?!well-known) { deny all; }
+
+            # ---- Application ----------------------------------------------------
+            # Rate-limited login (still handled by PHP-FPM like any other .php)
+            location = /wp-login.php {
+                limit_req zone=wplogin burst=5 nodelay;
+                limit_req_status 429;
+                try_files $$uri =404;
+                include /etc/nginx/snippets/php-fpm.conf;
+            }
+
             location / {
                 try_files $$uri $$uri/ /index.php?$$args;
             }
 
             location ~ \.php$ {
                 try_files $$uri =404;
-                include fastcgi_params;
-                fastcgi_pass $$fpm;
-                fastcgi_index index.php;
-                fastcgi_param SCRIPT_FILENAME $$document_root$$fastcgi_script_name;
-                fastcgi_param HTTPS $$fcgi_https;
-                fastcgi_intercept_errors on;
-                fastcgi_buffer_size 32k;
-                fastcgi_buffers 16 16k;
-                fastcgi_read_timeout 300s;
-                fastcgi_send_timeout 300s;
+                include /etc/nginx/snippets/php-fpm.conf;
             }
 
             # Long cache for static assets
             location ~* \.(css|js|jpg|jpeg|png|gif|webp|avif|ico|svg|woff|woff2|ttf|eot|mp4|webm)$ {
+                include /etc/nginx/snippets/security-headers.conf;
                 expires 30d;
                 add_header Cache-Control "public";
                 access_log off;
                 log_not_found off;
             }
-
-            # Never execute PHP from uploads
-            location ~* /(?:uploads|files)/.*\.php$ { deny all; }
-
-            # Block dotfiles (keep .well-known for Let's Encrypt etc.)
-            location ~ /\.(?!well-known) { deny all; }
-
-            # Uncomment if you do not use Jetpack / the WordPress mobile app:
-            # location = /xmlrpc.php { deny all; }
         }
         NGINXCONF
         exec nginx -g 'daemon off;'
@@ -135,8 +206,13 @@ services:
       start_period: 15s
 
   wordpress:
-    # Latest WordPress release, PHP pinned to 8.3 (use "wordpress:fpm" to float PHP too)
-    image: wordpress:php8.3-fpm
+    # WordPress 7.2 + PHP 8.3, pinned to the minor version so redeploys still pick up
+    # PHP/security patch releases. Core files live in the wordpress-files volume, so this
+    # tag only matters for a fresh install: core itself updates via WP_AUTO_UPDATE_CORE
+    # or `wp core update`. Bump the tags here every few months.
+    image: wordpress:7.2-php8.3-fpm
+    mem_limit: 1536m
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       mysql:
@@ -164,22 +240,24 @@ services:
           opcache.max_accelerated_files = 10000
           opcache.validate_timestamps = 1
           opcache.revalidate_freq = 60
-      # PHP-FPM process pool (lower pm.max_children on a small server)
+      # PHP-FPM process pool (sized for the 1.5G mem_limit above; raise both together)
       - type: bind
         source: ./fpm-custom.conf
         target: /usr/local/etc/php-fpm.d/zz-custom.conf
         content: |
           [www]
           pm = dynamic
-          pm.max_children = 12
-          pm.start_servers = 3
-          pm.min_spare_servers = 2
-          pm.max_spare_servers = 6
+          pm.max_children = 6
+          pm.start_servers = 2
+          pm.min_spare_servers = 1
+          pm.max_spare_servers = 3
           pm.max_requests = 500
           request_terminate_timeout = 300s
 
   mysql:
     image: mysql:8.4
+    mem_limit: 1g
+    logging: *default-logging
     restart: unless-stopped
     environment:
       - TZ=Europe/Budapest
@@ -206,6 +284,8 @@ services:
   # writes stay owned correctly.
   wp-cli:
     image: wordpress:cli-php8.3
+    mem_limit: 1g
+    logging: *default-logging
     restart: unless-stopped
     user: "33:33"
     depends_on:
@@ -227,7 +307,9 @@ services:
   # Replaces WP-Cron's "run on page visit" with a real 5-minute timer.
   # Keeps scheduled posts and abandoned-cart emails on time on quiet sites.
   wp-cron:
-    image: curlimages/curl:latest
+    image: curlimages/curl:8.24.0
+    mem_limit: 64m
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       - nginx
