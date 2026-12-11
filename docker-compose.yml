@@ -42,7 +42,8 @@ services:
     image: nginx:stable-alpine
     restart: unless-stopped
     depends_on:
-      - wordpress
+      wordpress:
+        condition: service_healthy
     environment:
       - SERVICE_FQDN_NGINX_80
       - TZ=Europe/Budapest
@@ -177,6 +178,14 @@ services:
           pm.max_spare_servers = 6
           pm.max_requests = 500
           request_terminate_timeout = 300s
+    # The image has no curl/wget/cgi-fcgi, but it has php: check that PHP-FPM
+    # accepts TCP connections on 9000 (does not run WordPress or touch MySQL).
+    healthcheck:
+      test: ["CMD-SHELL", "php -r '$$s=@fsockopen(\"127.0.0.1\",9000,$$e,$$m,3); exit($$s?0:1);'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
 
   mysql:
     image: mysql:8.4
@@ -230,7 +239,8 @@ services:
     image: curlimages/curl:latest
     restart: unless-stopped
     depends_on:
-      - nginx
+      nginx:
+        condition: service_healthy
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
