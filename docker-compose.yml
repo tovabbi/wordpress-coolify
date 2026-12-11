@@ -239,6 +239,77 @@ services:
           curl -fsS -o /dev/null http://nginx/wp-cron.php || true
         done
 
+  # ---- Backups --------------------------------------------------------------
+  # 1) db-backup: nightly mysqldump into the "backups" volume, keeps the last 7.
+  db-backup:
+    image: mysql:8.4
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      - TZ=Europe/Budapest
+      - MYSQL_PWD=${SERVICE_PASSWORD_MYSQL}
+    volumes:
+      - backups:/backups
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        sleep 300
+        while true; do
+          f=/backups/db-$$(date +%Y%m%d-%H%M%S).sql.gz
+          if mysqldump -h mysql -u wordpress --single-transaction --no-tablespaces --routines --triggers wordpress | gzip > "$$f.part"; then
+            mv "$$f.part" "$$f"; echo "db backup ok: $$f"
+          else
+            rm -f "$$f.part"; echo "db backup FAILED"
+          fi
+          for old in $$(ls -1t /backups/db-*.sql.gz 2>/dev/null | tail -n +8); do rm -f "$$old"; done
+          sleep 86400
+        done
+
+  # 2) files-backup: nightly tar of wp-content + wp-config.php (not WordPress core,
+  #    which is re-downloadable), then uploads /backups to an S3-compatible bucket
+  #    (Oracle Object Storage) if the BACKUP_BUCKET / OCI_S3_* variables are set in Coolify.
+  files-backup:
+    image: rclone/rclone:1.76
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      - TZ=Europe/Budapest
+      - BACKUP_BUCKET=${BACKUP_BUCKET:-}
+      - RCLONE_CONFIG_OFFSITE_TYPE=s3
+      - RCLONE_CONFIG_OFFSITE_PROVIDER=Other
+      - RCLONE_CONFIG_OFFSITE_ENDPOINT=${OCI_S3_ENDPOINT:-}
+      - RCLONE_CONFIG_OFFSITE_REGION=${OCI_S3_REGION:-}
+      - RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=${OCI_S3_ACCESS_KEY:-}
+      - RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY=${OCI_S3_SECRET_KEY:-}
+    volumes:
+      - wordpress-files:/var/www/html:ro
+      - backups:/backups
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        sleep 900
+        while true; do
+          f=/backups/files-$$(date +%Y%m%d-%H%M%S).tar.gz
+          if tar czf "$$f.part" -C /var/www/html wp-content wp-config.php; then
+            mv "$$f.part" "$$f"; echo "files backup ok: $$f"
+          else
+            rm -f "$$f.part"; echo "files backup FAILED"
+          fi
+          for old in $$(ls -1t /backups/files-*.tar.gz 2>/dev/null | tail -n +8); do rm -f "$$old"; done
+          if [ -n "$$BACKUP_BUCKET" ] && [ -n "$$RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID" ]; then
+            rclone copy /backups "offsite:$$BACKUP_BUCKET/wordpress" --include "*.gz" \
+              && rclone delete "offsite:$$BACKUP_BUCKET/wordpress" --min-age 30d \
+              && echo "offsite upload ok" || echo "offsite upload FAILED"
+          else
+            echo "offsite upload skipped (BACKUP_BUCKET / OCI_S3_* not set)"
+          fi
+          sleep 86400
+        done
+
 volumes:
   wordpress-files:
   mysql-data:
+  backups:
