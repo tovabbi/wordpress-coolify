@@ -212,7 +212,7 @@ services:
     # tag only matters for a fresh install: core itself updates via WP_AUTO_UPDATE_CORE
     # or `wp core update`. Bump the tags here every few months.
     image: wordpress:7.2-php8.3-fpm
-    mem_limit: 1536m
+    mem_limit: 3072m
     logging: *default-logging
     restart: unless-stopped
     depends_on:
@@ -248,7 +248,7 @@ services:
         content: |
           [www]
           pm = dynamic
-          pm.max_children = 6
+          pm.max_children = 8
           pm.start_servers = 2
           pm.min_spare_servers = 1
           pm.max_spare_servers = 3
