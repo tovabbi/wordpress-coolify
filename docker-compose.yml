@@ -9,7 +9,7 @@
 # Put your domain on the "nginx" service in the Coolify UI (not on "wordpress").
 #
 # HOST BIND MOUNTS (kalaposgomba.hu): the web root, nginx config and nginx logs live at
-# fixed host paths under /srv/vhm/kalaposgomba/{wp,nginx-conf,logs}. The folders must
+# fixed host paths under /srv/kalaposgomba.hu/{wp,nginx-conf,logs}. The folders must
 # exist with the right ownership BEFORE deploying (see the PR description). The database
 # (mysql-data) and backups stay in named volumes.
 #
@@ -64,11 +64,11 @@ services:
       - TZ=Europe/Budapest
     volumes:
       # Same volume as PHP-FPM, read-only: nginx serves static files directly
-      - /srv/vhm/kalaposgomba/wp:/var/www/html:ro
+      - /srv/kalaposgomba.hu/wp:/var/www/html:ro
       # nginx config (default.conf + snippets/), seeded on first start, then yours to edit
-      - /srv/vhm/kalaposgomba/nginx-conf:/etc/nginx/conf.d
+      - /srv/kalaposgomba.hu/nginx-conf:/etc/nginx/conf.d
       # access.log / error.log as real files (no longer in `docker logs`; rotate them)
-      - /srv/vhm/kalaposgomba/logs:/var/log/nginx
+      - /srv/kalaposgomba.hu/logs:/var/log/nginx
     # The config is written at start-up from here. "$$" becomes "$" when compose
     # reads the file, so nginx variables like $uri survive intact.
     command:
@@ -226,7 +226,7 @@ services:
 
   wordpress:
     # WordPress 7.2 + PHP 8.3, pinned to the minor version so redeploys still pick up
-    # PHP/security patch releases. Core files live in the host bind mount /srv/vhm/kalaposgomba/wp, so this
+    # PHP/security patch releases. Core files live in the host bind mount /srv/kalaposgomba.hu/wp, so this
     # tag only matters for a fresh install: core itself updates via WP_AUTO_UPDATE_CORE
     # or `wp core update`. Bump the tags here every few months.
     image: wordpress:7.2-php8.3-fpm
@@ -239,7 +239,7 @@ services:
     environment: *wordpress-env
     volumes:
       # Whole web root, so wp-config.php, salts, plugins, uploads all persist
-      - /srv/vhm/kalaposgomba/wp:/var/www/html
+      - /srv/kalaposgomba.hu/wp:/var/www/html
       # PHP settings (fixes "uploaded file exceeds upload_max_filesize")
       - type: bind
         source: ./php-custom.ini
@@ -322,7 +322,7 @@ services:
     working_dir: /var/www/html
     entrypoint: ["tail", "-f", "/dev/null"]
     volumes:
-      - /srv/vhm/kalaposgomba/wp:/var/www/html
+      - /srv/kalaposgomba.hu/wp:/var/www/html
       - type: bind
         source: ./php-cli.ini
         target: /usr/local/etc/php/conf.d/zz-cli.ini
@@ -395,7 +395,7 @@ services:
       - RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=${OCI_S3_ACCESS_KEY:-}
       - RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY=${OCI_S3_SECRET_KEY:-}
     volumes:
-      - /srv/vhm/kalaposgomba/wp:/var/www/html:ro
+      - /srv/kalaposgomba.hu/wp:/var/www/html:ro
       - backups:/backups
     entrypoint: ["/bin/sh", "-c"]
     command:

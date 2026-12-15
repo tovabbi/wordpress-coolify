@@ -2,11 +2,20 @@
 
 | Host path | Container path | Used by |
 | --- | --- | --- |
-| `/srv/vhm/kalaposgomba/wp` | `/var/www/html` | wordpress, wp-cli, nginx (ro), files-backup (ro) |
-| `/srv/vhm/kalaposgomba/nginx-conf` | `/etc/nginx/conf.d` (`default.conf`, `snippets/`) | nginx |
-| `/srv/vhm/kalaposgomba/logs` | `/var/log/nginx` | nginx |
+| `/srv/kalaposgomba.hu/wp` | `/var/www/html` | wordpress, wp-cli, nginx (ro), files-backup (ro) |
+| `/srv/kalaposgomba.hu/nginx-conf` | `/etc/nginx/conf.d` (`default.conf`, `snippets/`) | nginx |
+| `/srv/kalaposgomba.hu/logs` | `/var/log/nginx` | nginx |
 
 The database stays in the `mysql-data` named volume, backups in `backups`.
+
+## What to copy, and where
+
+| From | To | Copy? |
+| --- | --- | --- |
+| Docker volume `<uuid>_wordpress-files` (`/var/lib/docker/volumes/<vol>/_data/`) | `/srv/kalaposgomba.hu/wp/` | **Yes**, the whole thing (core, `wp-config.php`, `wp-content/` with uploads, plugins, themes) |
+| nginx config | `/srv/kalaposgomba.hu/nginx-conf/` | No. Written automatically on first start. Only if you hand-edited the live config, save it first: `sudo docker cp <nginx-container>:/etc/nginx/conf.d/default.conf ~/` |
+| old nginx logs | `/srv/kalaposgomba.hu/logs/` | No. They were only in `docker logs`; new logs start fresh |
+| `mysql-data` and `backups` volumes | stay where they are | No |
 
 ## Server steps BEFORE deploying (production, do them in order)
 
@@ -24,22 +33,22 @@ The database stays in the `mysql-data` named volume, backups in `backups`.
    ```
 3. **Create the folders with the right ownership** (www-data = uid/gid 33):
    ```bash
-   sudo mkdir -p /srv/vhm/kalaposgomba/{wp,nginx-conf,logs}
-   sudo chown 33:33 /srv/vhm/kalaposgomba/wp   # nginx-conf and logs stay root-owned
+   sudo mkdir -p /srv/kalaposgomba.hu/{wp,nginx-conf,logs}
+   sudo chown 33:33 /srv/kalaposgomba.hu/wp   # nginx-conf and logs stay root-owned
    ```
 4. **Stop the app in Coolify** (so nothing writes during the copy), then copy, keeping owners, permissions and timestamps:
    ```bash
-   sudo rsync -aHAX /var/lib/docker/volumes/$VOL/_data/ /srv/vhm/kalaposgomba/wp/
+   sudo rsync -aHAX /var/lib/docker/volumes/$VOL/_data/ /srv/kalaposgomba.hu/wp/
    ```
-5. **Verify** before deploying: `ls -la /srv/vhm/kalaposgomba/wp` shows `wp-config.php`, `wp-content/` owned by `33 33`, and `sudo du -sh` matches the volume. **Do not deploy against an empty `wp/` folder:** the WordPress image would unpack a fresh core and `wp-content/uploads` would look lost.
+5. **Verify** before deploying: `ls -la /srv/kalaposgomba.hu/wp` shows `wp-config.php`, `wp-content/` owned by `33 33`, and `sudo du -sh` matches the volume. **Do not deploy against an empty `wp/` folder:** the WordPress image would unpack a fresh core and `wp-content/uploads` would look lost.
 6. Nothing to copy for `nginx-conf`: the compose file writes the default config there on first start (only if `default.conf` is missing), after which you can edit it on the host. To reset to the compose defaults, delete `default.conf` and `snippets/` and redeploy.
-7. Merge, deploy in Coolify, then check the site, wp-admin, an upload, and `ls /srv/vhm/kalaposgomba/logs`.
+7. Merge, deploy in Coolify, then check the site, wp-admin, an upload, and `ls /srv/kalaposgomba.hu/logs`.
 8. Keep the old `wordpress-files` volume untouched for at least a week. **Rollback:** revert this change and redeploy; the old volume is still there (re-sync any uploads made since the cutover from `wp/`).
 
 ## Things that change
-- nginx logs are now real files, no longer in `docker logs`, and Docker's log rotation does not apply. Add `/etc/logrotate.d/kalaposgomba-nginx`:
+- nginx logs are now real files, no longer in `docker logs`, and Docker's log rotation does not apply. Add `/etc/logrotate.d/kalaposgomba-hu-nginx`:
   ```
-  /srv/vhm/kalaposgomba/logs/*.log {
+  /srv/kalaposgomba.hu/logs/*.log {
       weekly
       rotate 8
       compress
@@ -50,7 +59,7 @@ The database stays in the `mysql-data` named volume, backups in `backups`.
   ```
 - Edits to the nginx config in this compose file no longer apply automatically (see step 6).
 - On an SELinux host (Oracle Linux) bind mounts may need `:z`; Ubuntu does not.
-- Files edited on the host as root can break WordPress updates: use `sudo chown -R 33:33 /srv/vhm/kalaposgomba/wp` after.
+- Files edited on the host as root can break WordPress updates: use `sudo chown -R 33:33 /srv/kalaposgomba.hu/wp` after.
 
 ## `dcd` helper (shell into a Coolify container by name)
 
