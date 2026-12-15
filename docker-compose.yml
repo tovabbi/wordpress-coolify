@@ -8,6 +8,11 @@
 #
 # Put your domain on the "nginx" service in the Coolify UI (not on "wordpress").
 #
+# HOST BIND MOUNTS (kalaposgomba.hu): the web root, nginx config and nginx logs live at
+# fixed host paths under /srv/vhm/kalaposgomba/{wp,nginx-conf,logs}. The folders must
+# exist with the right ownership BEFORE deploying (see the PR description). The database
+# (mysql-data) and backups stay in named volumes.
+#
 # WP-CLI: the "wp-cli" service is a long-running helper container that shares the
 # WordPress files and environment. Run commands with (container name starts with
 # "wp-cli-" and carries your app uuid):
@@ -59,18 +64,26 @@ services:
       - TZ=Europe/Budapest
     volumes:
       # Same volume as PHP-FPM, read-only: nginx serves static files directly
-      - wordpress-files:/var/www/html:ro
+      - /srv/vhm/kalaposgomba/wp:/var/www/html:ro
+      # nginx config (default.conf + snippets/), seeded on first start, then yours to edit
+      - /srv/vhm/kalaposgomba/nginx-conf:/etc/nginx/conf.d
+      # access.log / error.log as real files (no longer in `docker logs`; rotate them)
+      - /srv/vhm/kalaposgomba/logs:/var/log/nginx
     # The config is written at start-up from here. "$$" becomes "$" when compose
     # reads the file, so nginx variables like $uri survive intact.
     command:
       - /bin/sh
       - -c
       - |
-        mkdir -p /etc/nginx/snippets
+        # The config dir is a host bind mount: write the defaults only if it is empty,
+        # so edits made on the host survive redeploys. To pick up a changed default from
+        # this file, delete default.conf (and snippets/) on the host and redeploy.
+        if [ ! -f /etc/nginx/conf.d/default.conf ]; then
+        mkdir -p /etc/nginx/conf.d/snippets
 
         # Shared by every location that sets its own add_header (nginx does not
         # inherit add_header into a location that defines one).
-        cat > /etc/nginx/snippets/security-headers.conf <<'HEADERS'
+        cat > /etc/nginx/conf.d/snippets/security-headers.conf <<'HEADERS'
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
@@ -79,7 +92,7 @@ services:
         HEADERS
 
         # Hand a request to PHP-FPM (used by the PHP and wp-login locations)
-        cat > /etc/nginx/snippets/php-fpm.conf <<'PHPFPM'
+        cat > /etc/nginx/conf.d/snippets/php-fpm.conf <<'PHPFPM'
         include fastcgi_params;
         fastcgi_pass $$fpm;
         fastcgi_index index.php;
@@ -127,7 +140,7 @@ services:
             client_body_timeout 300s;
 
             server_tokens off;
-            include /etc/nginx/snippets/security-headers.conf;
+            include /etc/nginx/conf.d/snippets/security-headers.conf;
 
             gzip on;
             gzip_comp_level 5;
@@ -176,7 +189,7 @@ services:
                 limit_req zone=wplogin burst=5 nodelay;
                 limit_req_status 429;
                 try_files $$uri =404;
-                include /etc/nginx/snippets/php-fpm.conf;
+                include /etc/nginx/conf.d/snippets/php-fpm.conf;
             }
 
             location / {
@@ -185,7 +198,7 @@ services:
 
             location ~ \.php$ {
                 try_files $$uri =404;
-                include /etc/nginx/snippets/php-fpm.conf;
+                include /etc/nginx/conf.d/snippets/php-fpm.conf;
             }
 
             # Browser caching for static assets (1 year). Must stay BELOW the deny rules
@@ -193,7 +206,7 @@ services:
             # robots.txt / sitemap.xml are deliberately NOT cached. WordPress appends
             # ?ver= to theme/plugin assets, so a new version gets a new URL.
             location ~* \.(css|js|ico|svg|woff2?|ttf|otf|eot|jpe?g|png|gif|webp|avif|mp4|webm|mp3|ogg|pdf)$ {
-                include /etc/nginx/snippets/security-headers.conf;
+                include /etc/nginx/conf.d/snippets/security-headers.conf;
                 expires 1y;
                 add_header Cache-Control "public, immutable";
                 access_log off;
@@ -201,6 +214,8 @@ services:
             }
         }
         NGINXCONF
+        fi
+        nginx -t
         exec nginx -g 'daemon off;'
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/nginx-health || exit 1"]
@@ -211,7 +226,7 @@ services:
 
   wordpress:
     # WordPress 7.2 + PHP 8.3, pinned to the minor version so redeploys still pick up
-    # PHP/security patch releases. Core files live in the wordpress-files volume, so this
+    # PHP/security patch releases. Core files live in the host bind mount /srv/vhm/kalaposgomba/wp, so this
     # tag only matters for a fresh install: core itself updates via WP_AUTO_UPDATE_CORE
     # or `wp core update`. Bump the tags here every few months.
     image: wordpress:7.2-php8.3-fpm
@@ -224,7 +239,7 @@ services:
     environment: *wordpress-env
     volumes:
       # Whole web root, so wp-config.php, salts, plugins, uploads all persist
-      - wordpress-files:/var/www/html
+      - /srv/vhm/kalaposgomba/wp:/var/www/html
       # PHP settings (fixes "uploaded file exceeds upload_max_filesize")
       - type: bind
         source: ./php-custom.ini
@@ -307,7 +322,7 @@ services:
     working_dir: /var/www/html
     entrypoint: ["tail", "-f", "/dev/null"]
     volumes:
-      - wordpress-files:/var/www/html
+      - /srv/vhm/kalaposgomba/wp:/var/www/html
       - type: bind
         source: ./php-cli.ini
         target: /usr/local/etc/php/conf.d/zz-cli.ini
@@ -380,7 +395,7 @@ services:
       - RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID=${OCI_S3_ACCESS_KEY:-}
       - RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY=${OCI_S3_SECRET_KEY:-}
     volumes:
-      - wordpress-files:/var/www/html:ro
+      - /srv/vhm/kalaposgomba/wp:/var/www/html:ro
       - backups:/backups
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -405,6 +420,5 @@ services:
         done
 
 volumes:
-  wordpress-files:
   mysql-data:
   backups:
