@@ -8,7 +8,11 @@
 #   dname <nick>        print the current container name, e.g. WEB=$(dname kalaposgomba-nginx)
 #   dlogs <nick> [...]  docker logs -f --tail 100 (extra args passed on)
 #
-# Nicknames come from Coolify's labels, so they survive redeploys:
+#   drefresh            re-read the resource names from Coolify (also runs by itself hourly)
+#
+# Nicknames come from the names in the Coolify dashboard (read from Coolify's own
+# database by drefresh, cached in ~/.dnick-coolify) or else from the container labels,
+# so they survive redeploys:
 #   <resource name>-<compose service>   e.g. kalaposgomba-nginx, kalaposgomba-mysql
 #   <resource name>                     for single-container apps and databases
 # Own names go in ~/.dnicks, one per line:  <nickname> <regex on container name or auto nickname>
@@ -18,12 +22,30 @@
 
 DNICK_DOCKER=${DNICK_DOCKER:-sudo docker}
 
-_dnick_slug() { tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'; }
+DNICK_MAP=${DNICK_MAP:-$HOME/.dnick-coolify}
+
+# uuid <TAB> name of every application, service and database, from Coolify's database.
+drefresh() {
+  local t out=""
+  for t in applications services standalone_postgresqls standalone_mysqls standalone_mariadbs \
+           standalone_redis standalone_mongodbs standalone_keydbs standalone_dragonflies standalone_clickhouses; do
+    out+=$($DNICK_DOCKER exec coolify-db psql -U coolify -d coolify -At -F $'\t' \
+             -c "select uuid, name from $t" 2>/dev/null)$'\n'
+  done
+  out=$(printf '%s' "$out" | sed '/^$/d')
+  if [ -z "$out" ]; then
+    echo "dnick: could not read names from the coolify-db container; using labels" >&2
+    touch "$DNICK_MAP"; return 1
+  fi
+  printf '%s\n' "$out" > "$DNICK_MAP"
+  [ "$1" = -q ] || echo "dnick: $(wc -l < "$DNICK_MAP") Coolify names loaded"
+}
 
 # Prints: nick <TAB> container <TAB> state, one line per container (newest first).
 _dnick_table() {
   local fmt='{{.Names}}\t{{.State}}\t{{.Label "coolify.resourceName"}}\t{{.Label "coolify.name"}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.project"}}'
-  $DNICK_DOCKER ps -a --format "$fmt" 2>/dev/null | awk -F'\t' -v OFS='\t' -v over="$HOME/.dnicks" '
+  [ -n "$(find "$DNICK_MAP" -mmin -60 2>/dev/null)" ] || drefresh -q
+  $DNICK_DOCKER ps -a --format "$fmt" 2>/dev/null | awk -F'\t' -v OFS='\t' -v over="$HOME/.dnicks" -v map="$DNICK_MAP" '
     function slug(s) { s = tolower(s); gsub(/[^a-z0-9]+/, "-", s); gsub(/^-+|-+$/, "", s); return s }
     function isid(s) { return length(s) >= 20 && s ~ /^[a-z0-9]+$/ && (s ~ /[0-9]/ || length(s) == 24) }
     BEGIN {
@@ -33,16 +55,20 @@ _dnick_table() {
         split(line, f, /[ \t]+/); if (f[1] == "") { f[1] = f[2]; f[2] = f[3] }
         n++; onick[n] = f[1]; orx[n] = f[2]
       }
+      while ((getline line < map) > 0) { split(line, f, "\t"); if (f[1] != "") cname[f[1]] = f[2] }
     }
     {
       name = $1; state = $2; res = slug($3); svc = slug($5); proj = $6
       # drop the app uuid and the deploy timestamp from the container name
-      k = split(name, part, "-"); base = ""
+      k = split(name, part, "-"); base = ""; uid = ""
       for (j = 1; j <= k; j++) {
+        if ((part[j] in cname) && uid == "") uid = part[j]
         if (isid(part[j]) || part[j] ~ /^[0-9]+T[0-9]+$/ || (part[j] ~ /^[0-9]+$/ && length(part[j]) >= 10)) continue
         base = base (base == "" ? "" : "-") part[j]
       }
       base = slug(base)
+      if (proj in cname) uid = proj
+      if (uid != "") res = slug(cname[uid])
       if (res == "" || isid(res)) res = ""
       if (svc != "" && (isid(svc) || svc == res)) svc = ""
       if (res != "" && svc != "") nick = res "-" svc

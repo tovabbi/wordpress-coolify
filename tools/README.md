@@ -2,8 +2,11 @@
 
 Coolify names containers like `nginx-8uwwcrgmaebnwgtuudroq3pp-20261215T131537`, and the
 timestamp changes on every deploy. `dnick.sh` gives each container a stable nickname
-built from Coolify's labels (resource name + compose service), so on the server you can
-type `dsh kalaposgomba-nginx` instead. Nothing in the apps or compose files changes.
+built from the resource's name in the Coolify dashboard plus its compose service, so on
+the server you can type `dsh kalaposgomba-nginx` instead. The names are read from
+Coolify's own database (the `coolify-db` container), cached in `~/.dnick-coolify` and
+re-read every hour; run `drefresh` right after you rename or add something in Coolify.
+If that database can't be read, the container labels are used instead. Nothing in the apps or compose files changes.
 
 ## 1. Check the labels first
 
@@ -29,6 +32,7 @@ dls
 | Command | What it does |
 | --- | --- |
 | `dls` | nicknames, state and real container names |
+| `drefresh` | re-read the names from Coolify now |
 | `dsh <nick> [dir]` | shell in the container (bash if present, else sh), optionally starting in `dir` |
 | `dcd <nick> [mount]` | cd to a mount's folder on the host; `mount` is a number, volume name or part of the path inside the container (e.g. `html`) |
 | `dmounts <nick>` | the container's mounts with their host paths |
